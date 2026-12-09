@@ -50,6 +50,90 @@ internal static class CredentialLocator
         }
     }
 
+    public static IEnumerable<CredentialLocation> Gemini()
+    {
+        var geminiHome = Environment.GetEnvironmentVariable("GEMINI_CLI_HOME");
+        if (!string.IsNullOrWhiteSpace(geminiHome))
+        {
+            yield return new CredentialLocation(Path.Combine(geminiHome, ".gemini", "oauth_creds.json"), "Windows (GEMINI_CLI_HOME)");
+        }
+
+        yield return new CredentialLocation(Path.Combine(UserProfile, ".gemini", "oauth_creds.json"), "Windows");
+
+        foreach (var home in WslHomes())
+        {
+            yield return new CredentialLocation(Path.Combine(home, ".gemini", "oauth_creds.json"), WslLabel(home));
+        }
+    }
+
+    public static IEnumerable<CredentialLocation> GeminiSettings()
+    {
+        var geminiHome = Environment.GetEnvironmentVariable("GEMINI_CLI_HOME");
+        if (!string.IsNullOrWhiteSpace(geminiHome))
+        {
+            yield return new CredentialLocation(Path.Combine(geminiHome, ".gemini", "settings.json"), "Windows (GEMINI_CLI_HOME)");
+        }
+
+        yield return new CredentialLocation(Path.Combine(UserProfile, ".gemini", "settings.json"), "Windows");
+
+        foreach (var home in WslHomes())
+        {
+            yield return new CredentialLocation(Path.Combine(home, ".gemini", "settings.json"), WslLabel(home));
+        }
+    }
+
+    /// <summary>
+    /// Locates the official Antigravity CLI (<c>agy</c>) binary on Windows.
+    /// Respects <c>ANTIGRAVITY_CLI_PATH</c> as authoritative when set.
+    /// </summary>
+    public static string? FindAntigravityCli()
+    {
+        var explicitPath = Environment.GetEnvironmentVariable("ANTIGRAVITY_CLI_PATH");
+        if (explicitPath is not null)
+        {
+            var trimmed = explicitPath.Trim();
+            return !string.IsNullOrEmpty(trimmed) && File.Exists(trimmed) ? trimmed : null;
+        }
+
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string[] knownPaths =
+        {
+            Path.Combine(UserProfile, ".local", "bin", "agy.exe"),
+            Path.Combine(UserProfile, ".antigravity", "bin", "agy.exe"),
+            Path.Combine(localAppData, "Programs", "antigravity", "agy.exe"),
+            Path.Combine(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
+            Path.Combine(localAppData, "antigravity", "agy.exe"),
+        };
+
+        foreach (var candidate in knownPaths)
+        {
+            if (File.Exists(candidate)) return candidate;
+        }
+
+        var pathEnv = Environment.GetEnvironmentVariable("PATH");
+        if (string.IsNullOrWhiteSpace(pathEnv)) return null;
+
+        string[] names = { "agy.exe", "agy.cmd", "agy.bat" };
+        foreach (var rawDir in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            var dir = rawDir.Trim('"');
+            if (string.IsNullOrWhiteSpace(dir)) continue;
+            foreach (var name in names)
+            {
+                try
+                {
+                    var full = Path.Combine(dir, name);
+                    if (File.Exists(full)) return full;
+                }
+                catch (ArgumentException)
+                {
+                }
+            }
+        }
+
+        return null;
+    }
+
     public static string UserProfile => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
 
     private static string WslLabel(string home)

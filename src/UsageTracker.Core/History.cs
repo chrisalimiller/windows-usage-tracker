@@ -4,6 +4,7 @@ namespace UsageTracker.Core;
 public static class Pace
 {
     public static readonly TimeSpan SessionLength = TimeSpan.FromHours(5);
+    public static readonly TimeSpan DailyLength = TimeSpan.FromHours(24);
     public static readonly TimeSpan WeeklyLength = TimeSpan.FromDays(7);
 
     /// <summary>

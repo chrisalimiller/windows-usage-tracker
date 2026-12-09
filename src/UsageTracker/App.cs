@@ -51,6 +51,7 @@ internal sealed class App : IDisposable
     {
         [ProviderKind.Claude] = new UsageHistory(),
         [ProviderKind.Codex] = new UsageHistory(),
+        [ProviderKind.Google] = new UsageHistory(),
     };
 
     private readonly SpaceReserver _reserver = new();
@@ -91,6 +92,9 @@ internal sealed class App : IDisposable
         {
             new ProviderPoller(new ClaudeUsageProvider(_http, CredentialLocator.Claude)),
             new ProviderPoller(new CodexUsageProvider(_http, CredentialLocator.Codex)),
+            new ProviderPoller(
+                new GoogleUsageProvider(_http, GoogleCliRunner.RunAgyUsageAsync, CredentialLocator.Gemini, CredentialLocator.GeminiSettings),
+                baseInterval: TimeSpan.FromMinutes(3)),
         };
     }
 
@@ -141,6 +145,7 @@ internal sealed class App : IDisposable
         _band.Clicked += () => TogglePanel(null);
         _band.Lost += () => _nextAttachAttempt = DateTime.MinValue;
         _panel = new DetailsPanel(_instance, _hwnd);
+        _panel.RefreshRequested += RefreshAll;
         _tray = new TrayFallback(_hwnd);
 
         _probe.SetInterval(_makeRoom ? SettledProbeInterval : DodgeProbeInterval);
@@ -555,21 +560,42 @@ internal sealed class App : IDisposable
         var panel = shown.Select(s =>
         {
             var r = s.Reading;
-            var detail = string.Join(" · ", new[]
-            {
-                r?.PlanLabel,
-                s.ReadingFetchedAt is { } f ? "updated " + Format.Age(now - f) : null,
-            }.Where(x => !string.IsNullOrEmpty(x)));
-            string Text(UsageWindow? w) => w is null ? (r is null ? "no reading yet" : "not reported") : Format.Reset(w.ResetsAt, now, zone, culture);
+            var sessionLen = r?.SessionLength ?? Pace.SessionLength;
+            var weeklyLen = r?.WeeklyLength ?? Pace.WeeklyLength;
+            var sessionPace = Pace.ElapsedFraction(r?.Session, sessionLen, now);
+            var weeklyPace = Pace.ElapsedFraction(r?.Weekly, weeklyLen, now);
+            string Text(UsageWindow? w) => w is null ? (r is null ? "no reading yet" : "not reported") : Format.ShortReset(w.ResetsAt, now, zone, culture);
             var message = s.Status == ProviderStatus.Pending ? "Loading…" : s.Status != ProviderStatus.Ok ? s.Message : null;
-            return new PanelProvider(s.Kind, s.DisplayName, detail.Length == 0 ? null : detail,
-                r?.Session, r?.Weekly,
-                Pace.ElapsedFraction(r?.Session, Pace.SessionLength, now),
-                Pace.ElapsedFraction(r?.Weekly, Pace.WeeklyLength, now),
-                Text(r?.Session), Text(r?.Weekly),
-                _history[s.Kind].Recent(now).ToArray(), now, message, Stale(s));
+            var updated = s.ReadingFetchedAt is { } f ? "updated " + Format.Age(now - f) : null;
+            return new PanelProvider(
+                s.Kind,
+                s.DisplayName,
+                r?.PlanLabel,
+                updated,
+                r?.SessionLabel ?? "5-hour",
+                r?.WeeklyLabel ?? "Weekly",
+                r?.Session,
+                r?.Weekly,
+                sessionPace,
+                weeklyPace,
+                Text(r?.Session),
+                Text(r?.Weekly),
+                Format.PaceDelta(r?.Session ?? r?.Weekly, r?.Session is not null ? sessionPace : weeklyPace),
+                r?.Pools,
+                _history[s.Kind].Recent(now).ToArray(),
+                now,
+                message,
+                Stale(s));
         }).ToArray();
-        _panel?.SetContent(panel, _lightTaskbar);
+
+        var latestFetch = shown
+            .Select(s => s.ReadingFetchedAt)
+            .Where(t => t.HasValue)
+            .Select(t => t!.Value)
+            .DefaultIfEmpty()
+            .Max();
+        var headerUpdated = latestFetch > DateTimeOffset.MinValue ? "updated " + Format.Age(now - latestFetch) : null;
+        _panel?.SetContent(panel, headerUpdated, _lightTaskbar);
 
         _tray?.UpdateTip(Format.Summary(snapshots));
 

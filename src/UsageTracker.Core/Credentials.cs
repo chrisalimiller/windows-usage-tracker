@@ -20,6 +20,12 @@ public sealed record CodexCredentials(string AccessToken, string? AccountId, Dat
     public bool IsExpired(DateTimeOffset now) => ExpiresAt is { } e && e <= now;
 }
 
+/// <summary>A Gemini CLI Google OAuth sign-in read from <c>~/.gemini/oauth_creds.json</c>.</summary>
+public sealed record GeminiCredentials(string AccessToken, DateTimeOffset? ExpiresAt, string? HostedDomain, string SourceLabel)
+{
+    public bool IsExpired(DateTimeOffset now) => ExpiresAt is { } e && e <= now;
+}
+
 /// <summary>Reads credential files without ever writing to them.</summary>
 public static class CredentialFiles
 {
@@ -101,8 +107,84 @@ public static class CredentialFiles
         }
     }
 
+    /// <summary>
+    /// Parses Gemini CLI's <c>oauth_creds.json</c>:
+    /// <c>{"access_token":"…","refresh_token":"…","id_token":"…","expiry_date":1762750000000}</c>.
+    /// </summary>
+    public static GeminiCredentials? ParseGemini(string json, string sourceLabel)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return null;
+            var token = root.Child("access_token").String() ?? root.Child("accessToken").String();
+            if (string.IsNullOrWhiteSpace(token)) return null;
+
+            DateTimeOffset? expires = null;
+            var rawExpiry = root.Child("expiry_date").Integer() ?? root.Child("expires_at").Integer() ?? root.Child("expiresAt").Integer();
+            if (rawExpiry is { } ms and > 0)
+            {
+                expires = ms > 100_000_000_000 ? FromUnixMs(ms) : FromUnixSeconds(ms);
+            }
+            else if (root.Child("expiry_date").IsoDate() is { } iso)
+            {
+                expires = iso;
+            }
+
+            var idToken = root.Child("id_token").String() ?? root.Child("idToken").String();
+            var hd = string.IsNullOrWhiteSpace(idToken) ? null : JwtStringClaim(idToken, "hd");
+            return new GeminiCredentials(token.Trim(), expires, hd, sourceLabel);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Checks Gemini CLI's <c>settings.json</c> for an explicit non-OAuth auth mode
+    /// (such as <c>gemini-api-key</c> or <c>vertex-ai</c>) that has no subscription quota.
+    /// </summary>
+    public static string? ParseGeminiUnsupportedAuthType(string json)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var selected = root.Child("security")?.Child("auth")?.Child("selectedType").String()
+                ?? root.Child("selectedAuthType").String()
+                ?? root.Child("auth")?.Child("selectedType").String();
+            if (string.IsNullOrWhiteSpace(selected)) return null;
+            return selected.Trim().ToLowerInvariant() switch
+            {
+                "gemini-api-key" => "Gemini API key",
+                "vertex-ai" or "use_vertex_ai" => "Vertex AI",
+                _ => null,
+            };
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>Reads the <c>exp</c> claim of a JWT without validating it. Null if it is not a JWT.</summary>
     public static DateTimeOffset? JwtExpiry(string token)
+    {
+        using var payload = DecodeJwtPayload(token);
+        return payload?.RootElement.Child("exp").Integer() is { } exp and > 0 ? FromUnixSeconds(exp) : null;
+    }
+
+    /// <summary>Reads a string claim (such as <c>hd</c>) from a JWT without validating it.</summary>
+    public static string? JwtStringClaim(string token, string claim)
+    {
+        using var payload = DecodeJwtPayload(token);
+        var value = payload?.RootElement.Child(claim).String();
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    private static JsonDocument? DecodeJwtPayload(string token)
     {
         var parts = token.Split('.');
         if (parts.Length < 2) return null;
@@ -110,8 +192,7 @@ public static class CredentialFiles
         {
             var payload = parts[1].Replace('-', '+').Replace('_', '/');
             payload = payload.PadRight(payload.Length + (4 - payload.Length % 4) % 4, '=');
-            using var doc = JsonDocument.Parse(Convert.FromBase64String(payload));
-            return doc.RootElement.Child("exp").Integer() is { } exp and > 0 ? FromUnixSeconds(exp) : null;
+            return JsonDocument.Parse(Convert.FromBase64String(payload));
         }
         catch (Exception ex) when (ex is FormatException or JsonException or ArgumentException)
         {
