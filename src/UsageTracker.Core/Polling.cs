@@ -42,6 +42,7 @@ public sealed class ProviderPoller : IDisposable
 {
     private readonly IUsageProvider _provider;
     private readonly Func<DateTimeOffset> _clock;
+    private readonly TimeSpan _baseInterval;
     private readonly CancellationTokenSource _stop = new();
     private readonly object _gate = new();
     private CancellationTokenSource _wake = new();
@@ -49,10 +50,11 @@ public sealed class ProviderPoller : IDisposable
     private ProviderSnapshot _snapshot;
     private DateTimeOffset _notBefore = DateTimeOffset.MinValue;
 
-    public ProviderPoller(IUsageProvider provider, Func<DateTimeOffset>? clock = null)
+    public ProviderPoller(IUsageProvider provider, Func<DateTimeOffset>? clock = null, TimeSpan? baseInterval = null)
     {
         _provider = provider;
         _clock = clock ?? (() => DateTimeOffset.UtcNow);
+        _baseInterval = baseInterval is { } b && b > TimeSpan.Zero ? b : Backoff.BaseInterval;
         _snapshot = ProviderSnapshot.Initial(provider.Kind);
     }
 
@@ -116,7 +118,9 @@ public sealed class ProviderPoller : IDisposable
             CoreLog.Verbose?.Invoke($"{_provider.Kind}: {result.Status}" + (result.Message is { } m ? $" ({m})" : string.Empty));
             Updated?.Invoke(snapshot);
 
-            var delay = Backoff.NextDelay(result.Status, failures, result.RetryAfter);
+            var delay = result.Status is ProviderStatus.Ok or ProviderStatus.Pending
+                ? _baseInterval
+                : Backoff.NextDelay(result.Status, failures, result.RetryAfter);
             var gap = result.RetryAfter is { } ra && ra > Backoff.MinimumGap ? ra : Backoff.MinimumGap;
             _notBefore = now + gap;
             await SleepAsync(delay, wakeable: true).ConfigureAwait(false);

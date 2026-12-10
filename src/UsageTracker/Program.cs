@@ -8,11 +8,11 @@ namespace UsageTracker;
 internal static class Program
 {
     private const string Usage = """
-        Windows Usage Tracker shows your Claude and Codex plan limits inside the taskbar.
+        Windows Usage Tracker shows your Claude, Codex and Google AI plan limits inside the taskbar.
 
           --diagnose   Write detailed logs (window handles, positions, every poll) to
                        %LOCALAPPDATA%\WindowsUsageTracker\usage-tracker.log
-          --check      Read both providers once, show the result in a message box, and exit
+          --check      Read all providers once, show the result in a message box, and exit
           --help       Show this help
         """;
 
@@ -56,7 +56,7 @@ internal static class Program
         }
     }
 
-    /// <summary>Fetches both providers once and shows what came back, for checking sign-ins without the taskbar.</summary>
+    /// <summary>Fetches all providers once and shows what came back, for checking sign-ins without the taskbar.</summary>
     private static int Check()
     {
         using var http = App.CreateHttpClient();
@@ -64,6 +64,7 @@ internal static class Program
         {
             new ClaudeUsageProvider(http, CredentialLocator.Claude),
             new CodexUsageProvider(http, CredentialLocator.Codex),
+            new GoogleUsageProvider(http, GoogleCliRunner.RunAgyUsageAsync, CredentialLocator.Gemini, CredentialLocator.GeminiSettings),
         };
 
         var now = DateTimeOffset.UtcNow;
@@ -75,7 +76,8 @@ internal static class Program
         }).ToArray();
 
         var text = Format.Tooltip(snapshots, now, TimeZoneInfo.Local, CultureInfo.CurrentCulture);
-        var ok = snapshots.All(s => s.Status == ProviderStatus.Ok);
+        var ok = snapshots.Any(s => s.Status == ProviderStatus.Ok)
+            && snapshots.All(s => s.Status is ProviderStatus.Ok or ProviderStatus.NotSignedIn or ProviderStatus.Unsupported);
         MessageBoxW(IntPtr.Zero, text + $"\r\n\r\nLog: {Log.FilePath}", "Windows Usage Tracker check", MB_OK | (ok ? MB_ICONINFORMATION : MB_ICONWARNING));
         return ok ? 0 : 2;
     }

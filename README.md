@@ -1,18 +1,20 @@
 # Windows Usage Tracker
 
-Shows your **Claude** and **Codex** plan limits inside the Windows taskbar. It is not a tray
+Shows your **Claude**, **Codex**, and **Google AI** plan limits inside the Windows taskbar. It is not a tray
 icon and not a floating window.
 
 ```
-Claude  5h ▰▰▰▰▱ 73%  7d ▰▰▱▱▱ 44%
-Codex   5h ▱▱▱▱▱  0%  7d ▰▱▱▱▱ 14%
+▎Claude  73%  │  ▎Codex  18%  │  ▎Google  42%
+▎▰▰▰▱▱  44%   │  ▎▰▱▱▱▱  14%  │  ▎▰▰▱▱▱  29%
 ```
 
-- **5h** is the rolling 5-hour session limit, **7d** the weekly limit (percent used), each with a
-  small meter bar. Bars are in each product's color (Claude orange, Codex blue); numbers and bars
-  turn amber at 70% and red at 90%.
-- **Click** for a details panel above the taskbar: bigger bars with a pace marker (where even use
-  would put you right now), reset times, plan, and the last five hours of 5-hour usage.
+- Each provider gets a **side-by-side 2-line tile** matching the Windows 11 taskbar clock rhythm:
+  top line shows the provider name and **5-hour** (or daily Pro) usage %; bottom line shows the
+  meter bar and **weekly** (or daily Flash) usage %. Accents are in each product's color (Claude
+  orange, Codex indigo, Google AI emerald-teal); bars and numbers turn amber at 70% and red at 90%.
+- **Click** for a **Fluent Bento** details panel above the taskbar: side-by-side cards with pace
+  markers, pace delta labels (`on pace` / `fast` / `spare`), reset countdowns, multi-pool breakdown
+  (e.g., Gemini Models vs Claude & GPT for Antigravity), 5-hour sparklines, and a header **Refresh** button.
 - Right-click for **Show details**, **Refresh now**,
   **Make room in the taskbar**, **Start with Windows**, **Open log folder** and **Exit**.
 - Keeps clear of your app buttons (see below), and follows light and dark taskbars, display
@@ -33,8 +35,8 @@ reserve space there, so the tracker does two things:
    puts the taskbar back exactly as it was and switches to dodging. Exiting the tracker also puts
    it back.
 2. **Dodge** (the fallback, or with **Make room** unticked). The widget sits left of the tray and
-   watches where the last app button ends. When they get close it shrinks to two small rings (one
-   per provider, showing whichever limit is closer), and if even that won't fit it steps aside to
+   watches where the last app button ends. When they get close it shrinks to small rings (one
+   per provider — `C`, `X`, `G` — showing whichever limit is closer), and if even that won't fit it steps aside to
    an icon in the notification area until there's room again. Clicking that icon opens the same
    details panel.
 
@@ -44,8 +46,11 @@ reserve space there, so the tracker does two things:
 - **Claude:** Claude Code signed in with your Claude subscription, on Windows and/or in WSL.
 - **Codex:** the Codex CLI signed in with your ChatGPT plan (`codex login`).
   An API-key sign-in has no plan limits, so it isn't shown.
+- **Google AI (auto-detected):**
+  - **Google AI Pro / Ultra / Starter:** the official Antigravity CLI (`agy`) installed and signed in (`agy`). Set `ANTIGRAVITY_CLI_PATH` if `agy.exe` is not on `PATH` or in standard install directories.
+  - **Gemini Code Assist Standard / Enterprise / Workspace:** Gemini CLI signed in with Google OAuth on Windows and/or WSL (`~/.gemini/oauth_creds.json`). API-key and Vertex AI auth modes have no plan limits and aren't shown.
 
-A provider that isn't signed in anywhere is hidden; if neither is, both rows show `--`.
+Any provider that isn't signed in is hidden automatically; if none are signed in, all tiles show `--`.
 
 ## Install and run
 
@@ -66,20 +71,22 @@ It's a single self-contained exe (about 35 MB); no .NET install is needed. Only 
 
 ## Where the numbers come from
 
-| | Credentials (read only, never modified) | Endpoint |
+| | Source / Credentials (read only, never modified) | Endpoint / Command |
 |---|---|---|
 | Claude | `%CLAUDE_CONFIG_DIR%\.credentials.json` if set, then `%USERPROFILE%\.claude\.credentials.json`, then `~/.claude/.credentials.json` in each WSL distro | `GET https://api.anthropic.com/api/oauth/usage` |
 | Codex | `%CODEX_HOME%\auth.json` if set, otherwise `%USERPROFILE%\.codex\auth.json`, then `~/.codex/auth.json` in each WSL distro | `GET https://chatgpt.com/backend-api/wham/usage` |
+| Google AI (Antigravity) | Auto-detected first: official `agy` binary (`ANTIGRAVITY_CLI_PATH`, standard install folders, or `PATH`) — never reads or reuses Antigravity OAuth tokens directly | `agy -p /usage --output-format json` (with `AGY_CLI_DISABLE_AUTO_UPDATE=true`) |
+| Google AI (Gemini CLI) | Fallback for Code Assist / Workspace: `%GEMINI_CLI_HOME%\.gemini\oauth_creds.json`, then `%USERPROFILE%\.gemini\oauth_creds.json`, then WSL `~/.gemini/oauth_creds.json` | `POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` & `:retrieveUserQuota` |
 
 - The first sign-in that hasn't expired wins. WSL is only checked when the Windows file is
   missing or expired, because opening `\\wsl.localhost\…` can start a distro.
-- The app never refreshes or writes tokens. Claude Code and Codex refresh their own sign-ins
+- The app never refreshes or writes tokens. Claude Code, Codex, and Gemini CLI refresh their own sign-ins
   when you use them; if a token has expired the label turns amber and the details panel says to
-  run the CLI once.
-- It polls every 90 seconds, backs off up to 15 minutes on errors, and honors `Retry-After`.
-- No telemetry and no server of its own. Tokens go only to the two endpoints above.
-- **Both endpoints are undocumented** and can change without notice. Each lives in one place
-  (`src/UsageTracker.Core/Providers.cs` and the two parsers) so it's easy to fix if it breaks;
+  run the CLI once. For Antigravity, `agy` handles its own authentication and requests.
+- Polls Claude and Codex every 90 seconds (Google AI every 3 minutes), backs off up to 15 minutes on errors, and honors `Retry-After`.
+- No telemetry and no server of its own. Tokens go only to each provider's endpoint above.
+- **These endpoints and CLI JSON outputs are undocumented** and can change without notice. Each lives in one place
+  (`src/UsageTracker.Core/Providers.cs` and the parsers) so it's easy to fix if it breaks;
   when a response can't be understood the details panel says so.
 
 ## Troubleshooting

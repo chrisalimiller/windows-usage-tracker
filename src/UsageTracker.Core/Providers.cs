@@ -1,7 +1,10 @@
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
 using UsageTracker.Core.Claude;
 using UsageTracker.Core.Codex;
+using UsageTracker.Core.Google;
 
 namespace UsageTracker.Core;
 
@@ -43,7 +46,7 @@ public abstract class UsageProviderBase : IUsageProvider
         {
             using var response = await Http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken).ConfigureAwait(false);
             var code = (int)response.StatusCode;
-            CoreLog.Verbose?.Invoke($"{name}: GET {request.RequestUri?.Host}{request.RequestUri?.AbsolutePath} -> HTTP {code}");
+            CoreLog.Verbose?.Invoke($"{name}: {request.Method} {request.RequestUri?.Host}{request.RequestUri?.AbsolutePath} -> HTTP {code}");
 
             if (response.IsSuccessStatusCode)
             {
@@ -250,5 +253,237 @@ public sealed class CodexUsageProvider : UsageProviderBase
         }
 
         return FetchResult.Success(reading);
+    }
+}
+
+/// <summary>Outcome of probing the official Antigravity CLI (<c>agy -p /usage --output-format json</c>).</summary>
+public enum AntigravityCliOutcome
+{
+    NotInstalled,
+    Ok,
+    NotSignedIn,
+    Timeout,
+    Failed,
+}
+
+/// <summary>Result of a single <c>agy -p /usage --output-format json</c> invocation.</summary>
+public sealed record AntigravityCliResult(AntigravityCliOutcome Outcome, string? Output = null, string? Error = null);
+
+/// <summary>
+/// Reads Google AI plan usage by auto-detecting the signed-in account source:
+/// <list type="number">
+/// <item>Official Antigravity CLI (<c>agy -p /usage --output-format json</c>) for Google AI Pro / Ultra / Starter plans (never touches Antigravity OAuth tokens directly).</item>
+/// <item>Gemini CLI read-only OAuth credentials (<c>~/.gemini/oauth_creds.json</c>) for Gemini Code Assist Standard/Enterprise and Workspace accounts.</item>
+/// </list>
+/// </summary>
+public sealed class GoogleUsageProvider : UsageProviderBase
+{
+    public static readonly Uri LoadCodeAssistUri = new("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist");
+    public static readonly Uri RetrieveUserQuotaUri = new("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota");
+
+    private const string GeminiRefreshHint = "Run Gemini CLI once to refresh your sign-in, or sign in with `agy`.";
+
+    private readonly Func<CancellationToken, Task<AntigravityCliResult>>? _runAntigravityCli;
+    private readonly Func<IEnumerable<CredentialLocation>> _geminiLocations;
+    private readonly Func<IEnumerable<CredentialLocation>>? _geminiSettingsLocations;
+    private readonly Func<string?> _cloudProject;
+
+    public GoogleUsageProvider(
+        HttpClient http,
+        Func<CancellationToken, Task<AntigravityCliResult>>? runAntigravityCli,
+        Func<IEnumerable<CredentialLocation>> geminiLocations,
+        Func<IEnumerable<CredentialLocation>>? geminiSettingsLocations = null,
+        Func<string?>? cloudProject = null,
+        Func<DateTimeOffset>? clock = null)
+        : base(http, clock)
+    {
+        _runAntigravityCli = runAntigravityCli;
+        _geminiLocations = geminiLocations;
+        _geminiSettingsLocations = geminiSettingsLocations;
+        _cloudProject = cloudProject ?? (() => Environment.GetEnvironmentVariable("GOOGLE_CLOUD_PROJECT"));
+    }
+
+    public override ProviderKind Kind => ProviderKind.Google;
+
+    public override async Task<FetchResult> FetchAsync(CancellationToken cancellationToken)
+    {
+        FetchResult? antigravityError = null;
+        var sawAgyNotSignedIn = false;
+
+        // 1. Prefer official Antigravity CLI (`agy`) for Google AI Pro / Ultra / Starter accounts.
+        if (_runAntigravityCli is not null)
+        {
+            var cli = await _runAntigravityCli(cancellationToken).ConfigureAwait(false);
+            switch (cli.Outcome)
+            {
+                case AntigravityCliOutcome.Ok when !string.IsNullOrWhiteSpace(cli.Output):
+                    if (AntigravityUsageParser.TryParse(cli.Output, Clock(), out var agyReading, out var parseError))
+                    {
+                        CoreLog.Verbose?.Invoke("Google: using Antigravity CLI (`agy`)");
+                        return FetchResult.Success(agyReading);
+                    }
+
+                    CoreLog.Info?.Invoke(parseError ?? "Antigravity usage output could not be parsed");
+                    antigravityError = FetchResult.Failure(ProviderStatus.BadResponse, "Antigravity (`agy`) usage output changed shape; an update may be needed.");
+                    break;
+
+                case AntigravityCliOutcome.NotSignedIn:
+                    CoreLog.Verbose?.Invoke("Google: Antigravity CLI is installed but not signed in; checking Gemini CLI");
+                    sawAgyNotSignedIn = true;
+                    break;
+
+                case AntigravityCliOutcome.Timeout:
+                    CoreLog.Verbose?.Invoke("Google: Antigravity CLI timed out; checking Gemini CLI");
+                    antigravityError = FetchResult.Failure(ProviderStatus.NetworkError, "Antigravity CLI (`agy`) usage check timed out.");
+                    break;
+
+                case AntigravityCliOutcome.Failed:
+                    CoreLog.Verbose?.Invoke($"Google: Antigravity CLI failed ({cli.Error ?? "unknown"}); checking Gemini CLI");
+                    antigravityError = FetchResult.Failure(ProviderStatus.NetworkError, cli.Error ?? "Couldn't read usage from Antigravity CLI (`agy`).");
+                    break;
+
+                case AntigravityCliOutcome.NotInstalled:
+                    CoreLog.Verbose?.Invoke("Google: Antigravity CLI (`agy`) not found; checking Gemini CLI");
+                    break;
+            }
+        }
+
+        // 2. Fallback: Gemini CLI OAuth credentials (Code Assist Standard/Enterprise & Workspace).
+        var geminiResult = await FetchGeminiCliAsync(cancellationToken).ConfigureAwait(false);
+        if (geminiResult.Status == ProviderStatus.Ok) return geminiResult;
+
+        // If Antigravity had an active error (timeout/bad response) and Gemini CLI isn't signed in, surface Antigravity's error.
+        if (antigravityError is not null && geminiResult.Status == ProviderStatus.NotSignedIn)
+        {
+            return antigravityError;
+        }
+
+        if (geminiResult.Status != ProviderStatus.NotSignedIn)
+        {
+            return geminiResult;
+        }
+
+        if (sawAgyNotSignedIn)
+        {
+            return FetchResult.Failure(ProviderStatus.NotSignedIn, "Antigravity CLI (`agy`) is not signed in. Run `agy` once to sign in with Google.");
+        }
+
+        return FetchResult.Failure(ProviderStatus.NotSignedIn, "No Google AI sign-in found. Sign in with `agy` (Antigravity) or `gemini` (Code Assist / Workspace).");
+    }
+
+    private async Task<FetchResult> FetchGeminiCliAsync(CancellationToken cancellationToken)
+    {
+        var now = Clock();
+        var credentials = FindGeminiCredentials(now, out var sawExpired);
+        if (credentials is null)
+        {
+            if (sawExpired)
+            {
+                return FetchResult.Failure(ProviderStatus.TokenExpired, "Your Gemini CLI sign-in has expired. " + GeminiRefreshHint);
+            }
+
+            if (FindUnsupportedGeminiAuthMode() is { } mode)
+            {
+                return FetchResult.Failure(ProviderStatus.Unsupported, $"Gemini CLI is signed in with {mode}, which has no plan limits to show.");
+            }
+
+            return FetchResult.Failure(ProviderStatus.NotSignedIn, "No Gemini CLI sign-in found.");
+        }
+
+        // Step A: loadCodeAssist discovers the project ID, plan label, and consumer-tier migration signal.
+        CodeAssistInfo? info = null;
+        using (var loadReq = new HttpRequestMessage(HttpMethod.Post, LoadCodeAssistUri))
+        {
+            AddCommonHeaders(loadReq, credentials.AccessToken);
+            loadReq.Content = new StringContent("""{"metadata":{"ideType":"GEMINI_CLI","pluginType":"GEMINI"}}""", Encoding.UTF8, "application/json");
+            var (loadBody, loadFailure) = await SendAsync(loadReq, GeminiRefreshHint, cancellationToken).ConfigureAwait(false);
+            if (loadFailure is not null)
+            {
+                // Auth or rate-limit errors fail immediately; other errors fall through to retrieveUserQuota.
+                if (loadFailure.Status is ProviderStatus.Unauthorized or ProviderStatus.RateLimited or ProviderStatus.NetworkError)
+                {
+                    return loadFailure;
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(loadBody))
+            {
+                info = GeminiUsageParser.ParseCodeAssistInfo(loadBody, credentials.HostedDomain);
+                if (info.ConsumerTierDeprecated)
+                {
+                    return FetchResult.Failure(
+                        ProviderStatus.Unsupported,
+                        "Google retired Gemini CLI OAuth for personal/AI Pro/Ultra accounts. Install and sign in with Antigravity (`agy`) instead.");
+                }
+            }
+        }
+
+        // Step B: retrieveUserQuota fetches per-model remaining fractions and reset times.
+        var projectId = info?.ProjectId;
+        if (string.IsNullOrWhiteSpace(projectId))
+        {
+            var envProject = _cloudProject();
+            if (!string.IsNullOrWhiteSpace(envProject)) projectId = envProject.Trim();
+        }
+
+        var quotaBodyJson = string.IsNullOrWhiteSpace(projectId)
+            ? "{}"
+            : JsonSerializer.Serialize(new { project = projectId });
+
+        using var quotaReq = new HttpRequestMessage(HttpMethod.Post, RetrieveUserQuotaUri);
+        AddCommonHeaders(quotaReq, credentials.AccessToken);
+        quotaReq.Content = new StringContent(quotaBodyJson, Encoding.UTF8, "application/json");
+
+        var (body, failure) = await SendAsync(quotaReq, GeminiRefreshHint, cancellationToken).ConfigureAwait(false);
+        if (failure is not null) return failure;
+
+        if (!GeminiUsageParser.TryParseQuota(body!, info?.PlanLabel, out var reading, out var error))
+        {
+            CoreLog.Info?.Invoke(error ?? "Gemini usage response could not be parsed");
+            return FetchResult.Failure(ProviderStatus.BadResponse, "Gemini usage response changed shape; an update may be needed.");
+        }
+
+        CoreLog.Verbose?.Invoke($"Google: using Gemini CLI credentials from {credentials.SourceLabel}");
+        return FetchResult.Success(reading);
+    }
+
+    private GeminiCredentials? FindGeminiCredentials(DateTimeOffset now, out bool sawExpired)
+    {
+        sawExpired = false;
+        foreach (var location in _geminiLocations())
+        {
+            var text = CredentialFiles.ReadShared(location.Path);
+            if (text is null) continue;
+            var parsed = CredentialFiles.ParseGemini(text, location.Label);
+            if (parsed is null)
+            {
+                CoreLog.Verbose?.Invoke($"Google: credentials at {location.Label} have no OAuth token");
+                continue;
+            }
+
+            if (parsed.IsExpired(now))
+            {
+                CoreLog.Verbose?.Invoke($"Google: Gemini credentials at {location.Label} expired {parsed.ExpiresAt:u}");
+                sawExpired = true;
+                continue;
+            }
+
+            CoreLog.Verbose?.Invoke($"Google: found Gemini credentials at {location.Label}");
+            return parsed;
+        }
+
+        return null;
+    }
+
+    private string? FindUnsupportedGeminiAuthMode()
+    {
+        if (_geminiSettingsLocations is null) return null;
+        foreach (var location in _geminiSettingsLocations())
+        {
+            var text = CredentialFiles.ReadShared(location.Path);
+            if (text is null) continue;
+            if (CredentialFiles.ParseGeminiUnsupportedAuthType(text) is { } mode) return mode;
+        }
+
+        return null;
     }
 }

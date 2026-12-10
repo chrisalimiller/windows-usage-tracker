@@ -5,6 +5,7 @@ public enum ProviderKind
 {
     Claude,
     Codex,
+    Google,
 }
 
 /// <summary>Outcome of the last attempt to read a provider's usage.</summary>
@@ -34,8 +35,19 @@ public enum ProviderStatus
 /// <param name="ResetsAt">When the window resets, if the server said.</param>
 public sealed record UsageWindow(double UsedPercent, DateTimeOffset? ResetsAt);
 
+/// <summary>One model-family quota pool within a provider (for example Gemini Models vs Claude &amp; GPT).</summary>
+public sealed record QuotaPool(string Name, UsageWindow? Session, UsageWindow? Weekly);
+
 /// <summary>The two windows the tracker shows. Either may be missing.</summary>
-public sealed record UsageReading(UsageWindow? Session, UsageWindow? Weekly, string? PlanLabel = null);
+public sealed record UsageReading(
+    UsageWindow? Session,
+    UsageWindow? Weekly,
+    string? PlanLabel = null,
+    string? SessionLabel = null,
+    string? WeeklyLabel = null,
+    IReadOnlyList<QuotaPool>? Pools = null,
+    TimeSpan? SessionLength = null,
+    TimeSpan? WeeklyLength = null);
 
 /// <summary>Everything the UI needs to know about one provider at a moment in time.</summary>
 public sealed record ProviderSnapshot(
@@ -50,7 +62,13 @@ public sealed record ProviderSnapshot(
     public static ProviderSnapshot Initial(ProviderKind kind) =>
         new(kind, ProviderStatus.Pending, null, null, null, DateTimeOffset.MinValue);
 
-    public string DisplayName => Kind == ProviderKind.Claude ? "Claude" : "Codex";
+    public string DisplayName => Kind switch
+    {
+        ProviderKind.Claude => "Claude",
+        ProviderKind.Codex => "Codex",
+        ProviderKind.Google => "Google",
+        _ => Kind.ToString(),
+    };
 
     /// <summary>
     /// Builds the next snapshot from a fetch result, keeping the last good reading when the
